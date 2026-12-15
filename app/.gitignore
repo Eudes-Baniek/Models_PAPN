@@ -1,0 +1,24 @@
+# Byte-compiled / cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Environnements virtuels et éditeurs
+.venv/
+venv/
+env/
+.env
+.vscode/
+.idea/
+
+# Logs et fichiers temporaires
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Optionnel : décommente si tu ne veux pas versionner les gros binaires .joblib dans Git
+# artifacts/models/*.joblib
