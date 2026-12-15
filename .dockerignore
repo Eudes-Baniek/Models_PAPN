@@ -1,0 +1,32 @@
+# Contrôle de version et documentation locale
+.git/
+.gitignore
+.dockerignore
+README.md
+
+# Environnements virtuels et caches Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Éditeurs et fichiers système
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs, données brutes ou fichiers temporaires
+*.log
+*.tmp
+*.bak
+*.csv
+*.xlsx
+
+# Décommente la ligne ci-dessous UNIQUEMENT si les .joblib ne sont pas copiés via COPY artifacts/
+# artifacts/models/*.joblib
