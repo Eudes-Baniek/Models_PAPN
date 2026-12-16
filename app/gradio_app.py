@@ -1,4 +1,5 @@
 import json
+import os
 import traceback
 from typing import Any, Dict, List
 
@@ -323,4 +324,6 @@ def build_gradio_app() -> gr.Blocks:
 gradio_app = build_gradio_app()
 
 if __name__ == "__main__":
-    gradio_app.launch(server_name="127.0.0.1", server_port=7860)
+    server_name = os.getenv("GRADIO_SERVER_NAME", "0.0.0.0")
+    server_port = int(os.getenv("GRADIO_SERVER_PORT", "7860"))
+    gradio_app.launch(server_name=server_name, server_port=server_port)
