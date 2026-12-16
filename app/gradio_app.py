@@ -59,6 +59,14 @@ CATEGORICAL_KEYS: List[str] = [
 ALL_DEDICATED_KEYS: List[str] = NUMERIC_KEYS + CATEGORICAL_KEYS
 
 
+def _resolve_gradio_auth() -> tuple[str, str] | None:
+    app_user = os.getenv("APP_USER", "").strip()
+    app_password = os.getenv("APP_PASSWORD", "").strip()
+    if app_user and app_password:
+        return (app_user, app_password)
+    return None
+
+
 def _to_json_safe(val: Any) -> Any:
     if isinstance(val, (np.integer,)):
         return int(val)
@@ -326,4 +334,8 @@ gradio_app = build_gradio_app()
 if __name__ == "__main__":
     server_name = os.getenv("GRADIO_SERVER_NAME", "0.0.0.0")
     server_port = int(os.getenv("GRADIO_SERVER_PORT", "7860"))
-    gradio_app.launch(server_name=server_name, server_port=server_port)
+    gradio_app.launch(
+        server_name=server_name,
+        server_port=server_port,
+        auth=_resolve_gradio_auth(),
+    )
