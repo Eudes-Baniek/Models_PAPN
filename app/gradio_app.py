@@ -25,7 +25,7 @@ DEFAULT_PORT_FEATURES: Dict[str, Any] = {
     "nb_heure_manoeuvre_sortie": 2,
     "Duree_préparation": 7,
     "Mois": 12,
-    "Jour_semaine": 2,
+    "Jour_semaine": 15,
     "Type": "BULK CARRIER",
     "Type_cargo": "Vrac solide",
     "Marchandise": "Blé",
@@ -375,7 +375,6 @@ def _is_manutention_model(model_key: str, ref_col: str) -> bool:
 
 
 def _find_excel_file() -> str | None:
-    # Racine du dépôt Models_PAPN (parent de app/) en priorité
     repo_root = Path(__file__).resolve().parent.parent
     candidates: List[Path] = [
         repo_root / "Base_remorquage.xlsx",
@@ -385,7 +384,7 @@ def _find_excel_file() -> str | None:
     ]
     for p in candidates:
         try:
-            if p.exists():
+            if p.exists() and p.is_file():
                 return str(p)
         except Exception:
             continue
@@ -398,7 +397,7 @@ def _load_reference_maps() -> tuple[
     Dict[str, str],
     Dict[str, float],
     Dict[str, float],
-    str | None,
+    str,
 ]:
     col_type_means: Dict[str, Dict[str, float]] = {
         col: {} for col in FALLBACK_COL_GLOBAL_MEANS
@@ -412,6 +411,7 @@ def _load_reference_maps() -> tuple[
     man_type_rates: Dict[str, float] = dict(FALLBACK_MANUTENTION_TYPE_RATES)
 
     excel_path = _find_excel_file()
+    status_msg = "⚠️ `Base_remorquage.xlsx` introuvable — valeurs de secours actives"
 
     if excel_path:
         try:
@@ -485,8 +485,10 @@ def _load_reference_maps() -> tuple[
                         .round(0)
                         .to_dict()
                     )
-        except Exception:
-            excel_path = None
+
+            status_msg = f"✅ Calcul dynamique actif depuis `{excel_path}` ({len(df)} lignes, feuille `{sheet_name}`)"
+        except Exception as exc:
+            status_msg = f"⚠️ Erreur lecture Excel ({exc}) — valeurs de secours actives"
 
     return (
         col_type_means,
@@ -494,7 +496,7 @@ def _load_reference_maps() -> tuple[
         model_to_top_type,
         rem_type_rates,
         man_type_rates,
-        excel_path,
+        status_msg,
     )
 
 
@@ -504,7 +506,7 @@ def _load_reference_maps() -> tuple[
     _MODEL_TO_TOP_TYPE,
     _REM_TYPE_RATES,
     _MAN_TYPE_RATES,
-    _EXCEL_LOADED_PATH,
+    _EXCEL_STATUS_MSG,
 ) = _load_reference_maps()
 
 
@@ -528,32 +530,32 @@ def _compute_reference_and_rates(
     # 1. Valeur réelle de référence selon le modèle et le type (case Type)
     if type_key in _COL_TYPE_MEANS.get(col, {}):
         ref_val = round(float(_COL_TYPE_MEANS[col][type_key]), 2)
-        ref_src = f"Calculé Excel (col={col}, Type={type_key})"
+        ref_src = f"Réf. calculée ({col} | Type={type_key})"
     else:
         ref_val = round(float(_COL_GLOBAL_MEANS.get(col, EMPIRICAL_GLOBAL_MEAN)), 2)
-        ref_src = f"Moyenne globale / secours (col={col}, Type={type_key or 'N/A'})"
+        ref_src = f"Réf. moyenne globale ({col} | Type={type_key or 'N/A'})"
 
     # 2. Coût horaire remorquage (FCFA/h) selon le type (case Type)
     if type_key in _REM_TYPE_RATES:
         rem_rate = round(float(_REM_TYPE_RATES[type_key]), 0)
-        rem_src = f"Calculé Excel remorquage (Type={type_key})"
+        rem_src = f"Remorquage calculé (Type={type_key})"
     else:
         rem_rate = round(float(FALLBACK_REMORQUAGE_RATE_GLOBAL), 0)
-        rem_src = f"Secours remorquage global (Type={type_key or 'N/A'})"
+        rem_src = f"Remorquage secours global (Type={type_key or 'N/A'})"
 
     # 3. Coût horaire navire / surestaries (manutention) : UNIQUEMENT pour tonne_heure_op et tonne_m_lineaire
     if _is_manutention_model(model_key, col):
         if type_key in _MAN_TYPE_RATES:
             man_rate = round(float(_MAN_TYPE_RATES[type_key]), 0)
-            man_src = f"Calculé Excel manutention (Type={type_key})"
+            man_src = f"Manutention calculée (Type={type_key})"
         else:
             man_rate = round(float(FALLBACK_MANUTENTION_RATE_GLOBAL), 0)
-            man_src = f"Secours manutention global (Type={type_key or 'N/A'})"
+            man_src = f"Manutention secours global (Type={type_key or 'N/A'})"
     else:
         man_rate = 0.0
-        man_src = "0 (modèle non manutention)"
+        man_src = "Manutention = 0 (modèle hors tonne_heure_op / tonne_m_lineaire)"
 
-    return ref_val, rem_rate, man_rate, f"{ref_src} | {rem_src} | {man_src}"
+    return ref_val, rem_rate, man_rate, f"{ref_src} • {rem_src} • {man_src}"
 
 
 def sync_roi_from_model(
@@ -562,7 +564,7 @@ def sync_roi_from_model(
 ) -> tuple[Any, ...]:
     parsed = _build_features_from_form(*form_values)
     resolved_type = _resolve_type_for_model(model_key, parsed.get("Type"))
-    ref_val, rem_rate, man_rate, _ = _compute_reference_and_rates(model_key, resolved_type)
+    ref_val, rem_rate, man_rate, trace = _compute_reference_and_rates(model_key, resolved_type)
 
     updated_form = []
     for key in ALL_DEDICATED_KEYS:
@@ -571,16 +573,16 @@ def sync_roi_from_model(
         else:
             updated_form.append(parsed.get(key))
 
-    return (ref_val, man_rate, rem_rate, *updated_form)
+    return (ref_val, man_rate, rem_rate, f"{_EXCEL_STATUS_MSG} — {trace}", *updated_form)
 
 
 def sync_roi_from_type(
     model_key: str,
     *form_values: Any,
-) -> tuple[float, float, float]:
+) -> tuple[float, float, float, str]:
     parsed = _build_features_from_form(*form_values)
-    ref_val, rem_rate, man_rate, _ = _compute_reference_and_rates(model_key, parsed.get("Type"))
-    return ref_val, man_rate, rem_rate
+    ref_val, rem_rate, man_rate, trace = _compute_reference_and_rates(model_key, parsed.get("Type"))
+    return ref_val, man_rate, rem_rate, f"{_EXCEL_STATUS_MSG} — {trace}"
 
 
 def simulate_financial_roi_from_model(
@@ -631,12 +633,10 @@ def simulate_financial_roi_from_model(
         else "Non applicable (réservé aux modèles `tonne_heure_op` et `tonne_m_lineaire`)"
     )
 
-    excel_status = f"`{_EXCEL_LOADED_PATH}`" if _EXCEL_LOADED_PATH else "Non trouvé (valeurs de secours utilisées)"
-
     summary_md = (
         f"### Impact financier calculé depuis le modèle `{model_key}`\n\n"
-        f"- **Fichier Excel (`Base_remorquage.xlsx`) :** {excel_status}\n"
-        f"- **Origine du calcul dynamique :** `{calc_trace}`\n"
+        f"- **État fichier Excel :** {_EXCEL_STATUS_MSG}\n"
+        f"- **Calcul :** `{calc_trace}`\n"
         f"- **Colonne de référence :** `{ref_col}`\n"
         f"- **Type de navire (`Type`) :** `{parsed.get('Type')}`\n"
         f"- **Valeur réelle de référence :** `{t_reel:.2f}`\n"
@@ -655,7 +655,7 @@ def simulate_financial_roi_from_model(
         {
             "model_key": model_key,
             "target": info.get("target", model_key),
-            "excel_file": _EXCEL_LOADED_PATH,
+            "excel_status": _EXCEL_STATUS_MSG,
             "calculation_trace": calc_trace,
             "reference_column": ref_col,
             "manutention_applicable": manutention_actif,
@@ -751,22 +751,18 @@ def build_gradio_app() -> gr.Blocks:
                 )
 
             with gr.Tab("Impact financier / ROI"):
-                gr.Markdown(
-                    "La valeur réelle de référence et les coûts horaires sont calculés dynamiquement depuis "
-                    "`Base_remorquage.xlsx` selon le modèle et la case `Type` des variables catégorielles. "
-                    "Le coût horaire navire / surestaries (manutention) s'applique uniquement aux modèles "
-                    "`tonne_heure_op` et `tonne_m_lineaire`. Tous les champs restent modifiables."
-                )
-
-                roi_form_components = _render_feature_form("roi", roi_inputs_map)
                 init_type = _resolve_type_for_model(
                     default_model,
                     str(DEFAULT_PORT_FEATURES.get("Type", "BULK CARRIER")),
                 )
-                initial_ref_duration, initial_rem_rate, initial_man_rate, _ = _compute_reference_and_rates(
+                initial_ref_duration, initial_rem_rate, initial_man_rate, initial_trace = _compute_reference_and_rates(
                     default_model,
                     init_type,
                 )
+
+                roi_status_md = gr.Markdown(f"**État :** {_EXCEL_STATUS_MSG} — `{initial_trace}`")
+
+                roi_form_components = _render_feature_form("roi", roi_inputs_map)
                 if "Type" in roi_inputs_map:
                     roi_inputs_map["Type"].value = init_type
 
@@ -817,18 +813,18 @@ def build_gradio_app() -> gr.Blocks:
                 roi_model_dd.change(
                     fn=sync_roi_from_model,
                     inputs=[roi_model_dd, *roi_form_components],
-                    outputs=[roi_duree_reelle, roi_cout_navire, roi_cout_remorquage, *roi_form_components],
+                    outputs=[roi_duree_reelle, roi_cout_navire, roi_cout_remorquage, roi_status_md, *roi_form_components],
                 )
                 if "Type" in roi_inputs_map:
                     roi_inputs_map["Type"].change(
                         fn=sync_roi_from_type,
                         inputs=[roi_model_dd, *roi_form_components],
-                        outputs=[roi_duree_reelle, roi_cout_navire, roi_cout_remorquage],
+                        outputs=[roi_duree_reelle, roi_cout_navire, roi_cout_remorquage, roi_status_md],
                     )
                 btn_load_ref.click(
                     fn=sync_roi_from_type,
                     inputs=[roi_model_dd, *roi_form_components],
-                    outputs=[roi_duree_reelle, roi_cout_navire, roi_cout_remorquage],
+                    outputs=[roi_duree_reelle, roi_cout_navire, roi_cout_remorquage, roi_status_md],
                 )
                 btn_calc_roi.click(
                     fn=simulate_financial_roi_from_model,
