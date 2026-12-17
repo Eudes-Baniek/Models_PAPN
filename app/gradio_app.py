@@ -77,6 +77,15 @@ TARGET_TO_EXCEL_COL: Dict[str, str] = {
     "nb_fournitures_sortie": "nb_fournitures_sortie",
 }
 
+MANUTENTION_MODELS_OR_COLS: set[str] = {
+    "tonne_heure_op",
+    "tonne_m_lineaire",
+    "tonnage_heure",
+    "Tonne/heure op",
+    "Tonne/m linéaire",
+    "Tonnage/heure au poste à quai",
+}
+
 # Moyennes globales de secours par colonne (issues de Base_remorquage.xlsx, onglet Base)
 FALLBACK_COL_GLOBAL_MEANS: Dict[str, float] = {
     "Duree_escale": 48.79,
@@ -93,6 +102,19 @@ FALLBACK_COL_GLOBAL_MEANS: Dict[str, float] = {
     "nb_remorqueurs_sortie": 1.71,
     "nb_fournitures_entree": 1.14,
     "nb_fournitures_sortie": 1.09,
+}
+
+# Valeurs de secours issues de Base_remorquage.xlsx
+FALLBACK_REMORQUAGE_RATE_GLOBAL: float = 2567704.0
+FALLBACK_MANUTENTION_RATE_GLOBAL: float = 101971.0
+FALLBACK_MANUTENTION_TYPE_RATES: Dict[str, float] = {
+    "BULK CARRIER": 117753.0,
+    "CARGO FRIG": 65636.0,
+    "CONTAINER SHIP": 64480.0,
+    "GENERAL CARGO SHIP": 85755.0,
+    "PASSENGER SHIP": 20975.0,
+    "SUPPLY SHIP": 78606.0,
+    "TANKER SHIP": 83008.0,
 }
 
 # Moyennes par type de navire pour Duree_escale (issues de Base_remorquage.xlsx, onglet Base, n=2386)
@@ -340,11 +362,28 @@ def _resolve_excel_column_for_model(model_key: str) -> str:
     return "Duree_escale"
 
 
+def _is_manutention_model(model_key: str, ref_col: str) -> bool:
+    meta = registry.models_meta.get(model_key, {})
+    tokens = {
+        (model_key or "").strip().lower(),
+        str(meta.get("target") or "").strip().lower(),
+        (ref_col or "").strip().lower(),
+    }
+    allowed = {x.lower() for x in MANUTENTION_MODELS_OR_COLS}
+    return bool(tokens & allowed)
+
+
 def _load_reference_maps() -> tuple[
     Dict[str, Dict[str, float]],
     Dict[str, Dict[str, float]],
     Dict[str, float],
     list[str],
+    Dict[str, str],
+    Dict[str, str],
+    Dict[str, float],
+    Dict[str, float],
+    Dict[str, float],
+    Dict[str, float],
 ]:
     col_type_means: Dict[str, Dict[str, float]] = {
         col: {} for col in FALLBACK_COL_GLOBAL_MEANS
@@ -356,6 +395,13 @@ def _load_reference_maps() -> tuple[
     }
     col_global_means: Dict[str, float] = dict(FALLBACK_COL_GLOBAL_MEANS)
     ship_names: set[str] = set()
+    ship_to_type: Dict[str, str] = {}
+    model_to_top_type: Dict[str, str] = {}
+
+    rem_ship_rates: Dict[str, float] = {}
+    rem_type_rates: Dict[str, float] = {}
+    man_ship_rates: Dict[str, float] = {}
+    man_type_rates: Dict[str, float] = dict(FALLBACK_MANUTENTION_TYPE_RATES)
 
     candidate_paths = [
         "Base_remorquage.xlsx",
@@ -370,6 +416,7 @@ def _load_reference_maps() -> tuple[
             xls = pd.ExcelFile(excel_path)
             sheet_name = "Base" if "Base" in xls.sheet_names else xls.sheet_names[0]
             df = pd.read_excel(excel_path, sheet_name=sheet_name)
+
             type_series = (
                 df["Type"].astype(str).str.strip().str.upper()
                 if "Type" in df.columns
@@ -380,10 +427,20 @@ def _load_reference_maps() -> tuple[
                 if "Gemi_Adi" in df.columns
                 else None
             )
+            rub_series = (
+                df["Rubrique"].astype(str).str.strip().str.upper()
+                if "Rubrique" in df.columns
+                else None
+            )
+
             if ship_series is not None:
-                ship_names.update(
-                    s for s in ship_series.dropna().unique() if s and s != "NAN"
-                )
+                for idx, s_val in ship_series.items():
+                    if s_val and s_val != "NAN":
+                        ship_names.add(s_val)
+                        if type_series is not None and s_val not in ship_to_type:
+                            t_val = type_series.loc[idx]
+                            if t_val and t_val != "NAN":
+                                ship_to_type[s_val] = t_val
 
             for col in FALLBACK_COL_GLOBAL_MEANS:
                 if col not in df.columns:
@@ -401,6 +458,9 @@ def _load_reference_maps() -> tuple[
                         .to_dict()
                     )
                     col_type_means[col].update(t_grp)
+                    if t_grp:
+                        top_t = max(t_grp.items(), key=lambda kv: kv[1])[0]
+                        model_to_top_type[col] = top_t
                 if ship_series is not None:
                     s_grp = (
                         valid.groupby(ship_series.loc[valid.index])["_v"]
@@ -409,11 +469,72 @@ def _load_reference_maps() -> tuple[
                         .to_dict()
                     )
                     col_ship_means[col].update(s_grp)
+
+            # Taux horaire remorquage (FCFA/h)
+            if "montant_total_mouvements" in df.columns:
+                mt_mvt = pd.to_numeric(df["montant_total_mouvements"], errors="coerce")
+                man_in = pd.to_numeric(df.get("nb_heure_manoeuvre_entree"), errors="coerce").fillna(0.0)
+                man_out = pd.to_numeric(df.get("nb_heure_manoeuvre_sortie"), errors="coerce").fillna(0.0)
+                tot_man_h = man_in + man_out
+                rem_mask = (tot_man_h > 0) & (mt_mvt > 0)
+                rem_df = df.loc[rem_mask].copy()
+                rem_df["_rate"] = mt_mvt.loc[rem_mask] / tot_man_h.loc[rem_mask]
+                if not rem_df.empty:
+                    if type_series is not None:
+                        rem_type_rates = (
+                            rem_df.groupby(type_series.loc[rem_df.index])["_rate"]
+                            .mean()
+                            .round(0)
+                            .to_dict()
+                        )
+                    if ship_series is not None:
+                        rem_ship_rates = (
+                            rem_df.groupby(ship_series.loc[rem_df.index])["_rate"]
+                            .mean()
+                            .round(0)
+                            .to_dict()
+                        )
+
+                # Taux horaire manutention / surestaries (FCFA/h)
+                dur_op = pd.to_numeric(df.get("Duree_operationnelle"), errors="coerce")
+                dur_esc = pd.to_numeric(df.get("Duree_escale"), errors="coerce")
+                eff_h = np.where(dur_op > 0, dur_op, dur_esc)
+                man_mask = (mt_mvt > 0) & (eff_h > 0)
+                if rub_series is not None:
+                    man_mask = man_mask & (rub_series == "MANUTENTION")
+                man_df = df.loc[man_mask].copy()
+                man_df["_rate"] = mt_mvt.loc[man_mask] / pd.Series(eff_h, index=df.index).loc[man_mask]
+                if not man_df.empty:
+                    if type_series is not None:
+                        man_type_rates.update(
+                            man_df.groupby(type_series.loc[man_df.index])["_rate"]
+                            .mean()
+                            .round(0)
+                            .to_dict()
+                        )
+                    if ship_series is not None:
+                        man_ship_rates = (
+                            man_df.groupby(ship_series.loc[man_df.index])["_rate"]
+                            .mean()
+                            .round(0)
+                            .to_dict()
+                        )
         except Exception:
             pass
 
     ship_choices = ["(Par type de navire)"] + sorted(ship_names)
-    return col_type_means, col_ship_means, col_global_means, ship_choices
+    return (
+        col_type_means,
+        col_ship_means,
+        col_global_means,
+        ship_choices,
+        ship_to_type,
+        model_to_top_type,
+        rem_ship_rates,
+        rem_type_rates,
+        man_ship_rates,
+        man_type_rates,
+    )
 
 
 (
@@ -421,33 +542,89 @@ def _load_reference_maps() -> tuple[
     _COL_SHIP_MEANS,
     _COL_GLOBAL_MEANS,
     _SHIP_CHOICES,
+    _SHIP_TO_TYPE,
+    _MODEL_TO_TOP_TYPE,
+    _REM_SHIP_RATES,
+    _REM_TYPE_RATES,
+    _MAN_SHIP_RATES,
+    _MAN_TYPE_RATES,
 ) = _load_reference_maps()
 
 
-def get_real_reference_duration(
+def _resolve_type_for_model_and_ship(
+    model_key: str,
+    navire_selection: str,
+    current_type: str | None,
+) -> str:
+    nav_key = (navire_selection or "").strip().upper()
+    if nav_key and nav_key != "(PAR TYPE DE NAVIRE)" and nav_key in _SHIP_TO_TYPE:
+        return _SHIP_TO_TYPE[nav_key]
+    col = _resolve_excel_column_for_model(model_key)
+    if col in _MODEL_TO_TOP_TYPE:
+        return _MODEL_TO_TOP_TYPE[col]
+    return (current_type or str(DEFAULT_PORT_FEATURES.get("Type", "BULK CARRIER"))).strip().upper()
+
+
+def _compute_reference_and_rates(
+    model_key: str,
+    navire_selection: str,
+    type_val: str | None,
+) -> tuple[float, float, float]:
+    col = _resolve_excel_column_for_model(model_key)
+    nav_key = (navire_selection or "").strip().upper()
+    type_key = (type_val or "").strip().upper()
+
+    # 1. Valeur réelle de référence selon le modèle, le navire ou le type
+    if nav_key and nav_key != "(PAR TYPE DE NAVIRE)" and nav_key in _COL_SHIP_MEANS.get(col, {}):
+        ref_val = round(float(_COL_SHIP_MEANS[col][nav_key]), 2)
+    elif type_key in _COL_TYPE_MEANS.get(col, {}):
+        ref_val = round(float(_COL_TYPE_MEANS[col][type_key]), 2)
+    else:
+        ref_val = round(float(_COL_GLOBAL_MEANS.get(col, EMPIRICAL_GLOBAL_MEAN)), 2)
+
+    # 2. Coût horaire remorquage (FCFA/h) selon navire ou type
+    if nav_key and nav_key != "(PAR TYPE DE NAVIRE)" and nav_key in _REM_SHIP_RATES:
+        rem_rate = round(float(_REM_SHIP_RATES[nav_key]), 0)
+    elif type_key in _REM_TYPE_RATES:
+        rem_rate = round(float(_REM_TYPE_RATES[type_key]), 0)
+    else:
+        rem_rate = round(float(FALLBACK_REMORQUAGE_RATE_GLOBAL), 0)
+
+    # 3. Coût horaire navire / surestaries (manutention) : UNIQUEMENT pour tonne_heure_op et tonne_m_lineaire
+    if _is_manutention_model(model_key, col):
+        if nav_key and nav_key != "(PAR TYPE DE NAVIRE)" and nav_key in _MAN_SHIP_RATES:
+            man_rate = round(float(_MAN_SHIP_RATES[nav_key]), 0)
+        elif type_key in _MAN_TYPE_RATES:
+            man_rate = round(float(_MAN_TYPE_RATES[type_key]), 0)
+        else:
+            man_rate = round(float(FALLBACK_MANUTENTION_RATE_GLOBAL), 0)
+    else:
+        man_rate = 0.0
+
+    return ref_val, rem_rate, man_rate
+
+
+def sync_roi_from_model_and_ship(
     model_key: str,
     navire_selection: str,
     *form_values: Any,
-) -> float:
+) -> tuple[Any, ...]:
     parsed = _build_features_from_form(*form_values)
-    col = _resolve_excel_column_for_model(model_key)
+    resolved_type = _resolve_type_for_model_and_ship(
+        model_key, navire_selection, parsed.get("Type")
+    )
+    ref_val, rem_rate, man_rate = _compute_reference_and_rates(
+        model_key, navire_selection, resolved_type
+    )
 
-    nav_key = (navire_selection or "").strip().upper()
-    if (
-        nav_key
-        and nav_key != "(PAR TYPE DE NAVIRE)"
-        and nav_key in _COL_SHIP_MEANS.get(col, {})
-    ):
-        return round(float(_COL_SHIP_MEANS[col][nav_key]), 2)
+    updated_form = []
+    for key in ALL_DEDICATED_KEYS:
+        if key == "Type":
+            updated_form.append(resolved_type)
+        else:
+            updated_form.append(parsed.get(key))
 
-    type_key = str(parsed.get("Type") or "").strip().upper()
-    if type_key in _COL_TYPE_MEANS.get(col, {}):
-        return round(float(_COL_TYPE_MEANS[col][type_key]), 2)
-
-    if col in _COL_GLOBAL_MEANS:
-        return round(float(_COL_GLOBAL_MEANS[col]), 2)
-
-    return round(float(EMPIRICAL_GLOBAL_MEAN), 2)
+    return (ref_val, man_rate, rem_rate, *updated_form)
 
 
 def simulate_financial_roi_from_model(
@@ -456,12 +633,12 @@ def simulate_financial_roi_from_model(
     duree_reelle_heures: float,
     cout_horaire_navire: float,
     cout_horaire_remorquage: float,
-    nb_escales_an: float,
     part_remorquage_liee_au_gain: float,
     *form_values: Any,
 ) -> tuple[str, str]:
     parsed = _build_features_from_form(*form_values)
     ref_col = _resolve_excel_column_for_model(model_key)
+    manutention_actif = _is_manutention_model(model_key, ref_col)
 
     try:
         pred, info = registry.predict(model_key, parsed)
@@ -473,9 +650,8 @@ def simulate_financial_roi_from_model(
         )
 
     t_reel = max(0.0, float(duree_reelle_heures or 0.0))
-    c_nav = max(0.0, float(cout_horaire_navire or 0.0))
+    c_nav = max(0.0, float(cout_horaire_navire or 0.0)) if manutention_actif else 0.0
     c_rem = max(0.0, float(cout_horaire_remorquage or 0.0))
-    n_escales = max(0.0, float(nb_escales_an or 0.0))
     part_rem = min(100.0, max(0.0, float(part_remorquage_liee_au_gain or 0.0))) / 100.0
 
     ecart_heures = t_reel - t_predit
@@ -483,21 +659,9 @@ def simulate_financial_roi_from_model(
     heures_perdues = max(0.0, -ecart_heures)
     pct_ecart = ((t_reel - t_predit) / t_reel * 100.0) if t_reel > 0 else 0.0
 
-    heures_an = n_escales * ecart_heures
-    heures_mois = heures_an / 12.0
-
     impact_navire_escale = ecart_heures * c_nav
     impact_remorquage_escale = ecart_heures * part_rem * c_rem
     impact_total_escale = impact_navire_escale + impact_remorquage_escale
-
-    impact_navire_an = impact_navire_escale * n_escales
-    impact_navire_mois = impact_navire_an / 12.0
-
-    impact_remorquage_an = impact_remorquage_escale * n_escales
-    impact_remorquage_mois = impact_remorquage_an / 12.0
-
-    impact_total_an = impact_total_escale * n_escales
-    impact_total_mois = impact_total_an / 12.0
 
     statut = (
         f" **Économie réalisée** : `{heures_gagnees:.2f}` gagnés par escale ({pct_ecart:.1f} %)"
@@ -505,17 +669,26 @@ def simulate_financial_roi_from_model(
         else f" **Dépassement / alerte surcoût** : `{heures_perdues:.2f}` au-dessus de la référence ({abs(pct_ecart):.1f} %)"
     )
 
+    manut_note = (
+        "Actif (modèle manutention `tonne_heure_op` / `tonne_m_lineaire`)"
+        if manutention_actif
+        else "Non applicable (réservé aux modèles `tonne_heure_op` et `tonne_m_lineaire`)"
+    )
+
     summary_md = (
         f"### Impact financier calculé depuis le modèle `{model_key}`\n\n"
         f"- **Colonne de référence (`Base_remorquage.xlsx`) :** `{ref_col}`\n"
+        f"- **Type de navire (`Type`) :** `{parsed.get('Type')}`\n"
         f"- **Valeur réelle de référence :** `{t_reel:.2f}`\n"
         f"- **Valeur prédite par le modèle :** `{t_predit:.2f}`\n"
-        f"- **Écart (Référence − Prédit) :** `{ecart_heures:+.2f}` — {statut}\n\n"
-        f"| Indicateur | Par escale | Mensuel (extrapolé) | Annuel ({n_escales:.0f} escales) |\n"
-        f"| :--- | :---: | :---: | :---: |\n"
-        f"| **Impact total net** | **{_format_fcfa(impact_total_escale)}** | **{_format_fcfa(impact_total_mois)}** | **{_format_fcfa(impact_total_an)}** |\n"
-        f"| Temps navire / surestaries | {_format_fcfa(impact_navire_escale)} | {_format_fcfa(impact_navire_mois)} | {_format_fcfa(impact_navire_an)} |\n"
-        f"| Remorquage ({part_rem * 100:.0f} % de l'écart) | {_format_fcfa(impact_remorquage_escale)} | {_format_fcfa(impact_remorquage_mois)} | {_format_fcfa(impact_remorquage_an)} |"
+        f"- **Écart (Référence − Prédit) :** `{ecart_heures:+.2f}` — {statut}\n"
+        f"- **Coût horaire navire / surestaries (manutention) :** `{_format_fcfa(c_nav)}` — *{manut_note}*\n"
+        f"- **Coût horaire remorquage :** `{_format_fcfa(c_rem)}`\n\n"
+        f"| Indicateur | Impact estimé |\n"
+        f"| :--- | :---: |\n"
+        f"| **Impact total net** | **{_format_fcfa(impact_total_escale)}** |\n"
+        f"| Navire / surestaries (manutention) | {_format_fcfa(impact_navire_escale)} |\n"
+        f"| Remorquage ({part_rem * 100:.0f} % de l'écart) | {_format_fcfa(impact_remorquage_escale)} |"
     )
 
     details_json = json.dumps(
@@ -523,17 +696,18 @@ def simulate_financial_roi_from_model(
             "model_key": model_key,
             "target": info.get("target", model_key),
             "reference_column": ref_col,
+            "manutention_applicable": manutention_actif,
             "navire_selectionne": navire_selection,
             "ship_type": parsed.get("Type"),
             "valeur_reference_reelle": t_reel,
             "valeur_predite": round(t_predit, 4),
             "ecart_reference_moins_predit": round(ecart_heures, 4),
             "ecart_pourcent": round(pct_ecart, 2),
-            "impact_total_escale_fcfa": round(impact_total_escale, 2),
-            "impact_total_mois_fcfa": round(impact_total_mois, 2),
-            "impact_total_an_fcfa": round(impact_total_an, 2),
-            "volume_net_mois": round(heures_mois, 2),
-            "volume_net_an": round(heures_an, 2),
+            "cout_horaire_navire_manutention_fcfa": c_nav,
+            "cout_horaire_remorquage_fcfa": c_rem,
+            "impact_navire_manutention_fcfa": round(impact_navire_escale, 2),
+            "impact_remorquage_fcfa": round(impact_remorquage_escale, 2),
+            "impact_total_fcfa": round(impact_total_escale, 2),
         },
         indent=2,
         ensure_ascii=False,
@@ -617,17 +791,25 @@ def build_gradio_app() -> gr.Blocks:
 
             with gr.Tab("Impact financier / ROI"):
                 gr.Markdown(
-                    "La valeur de référence utilise la moyenne réelle correspondante au **modèle choisi** "
-                    "(`Duree_en_rade`, `Duree_escale`, `Tonne/heure op`, `Tonne/m linéaire`, remorqueurs, fournitures...) "
-                    "selon le navire (`Gemi_Adi`) ou son type (`Type`) dans `Base_remorquage.xlsx` (modifiable à la main avant calcul)."
+                    "La valeur réelle de référence et les coûts horaires sont calculés automatiquement depuis "
+                    "`Base_remorquage.xlsx` selon le modèle, le navire (`Gemi_Adi`) et le type de navire (`Type`). "
+                    "Le coût horaire navire / surestaries (manutention) s'applique uniquement aux modèles "
+                    "`tonne_heure_op` et `tonne_m_lineaire`. Tous les champs restent modifiables."
                 )
 
                 roi_form_components = _render_feature_form("roi", roi_inputs_map)
-                initial_ref_duration = get_real_reference_duration(
+                init_type = _resolve_type_for_model_and_ship(
                     default_model,
                     "(Par type de navire)",
-                    *(DEFAULT_PORT_FEATURES.get(k) for k in ALL_DEDICATED_KEYS),
+                    str(DEFAULT_PORT_FEATURES.get("Type", "BULK CARRIER")),
                 )
+                initial_ref_duration, initial_rem_rate, initial_man_rate = _compute_reference_and_rates(
+                    default_model,
+                    "(Par type de navire)",
+                    init_type,
+                )
+                if "Type" in roi_inputs_map:
+                    roi_inputs_map["Type"].value = init_type
 
                 with gr.Row():
                     roi_model_dd = gr.Dropdown(
@@ -645,23 +827,18 @@ def build_gradio_app() -> gr.Blocks:
                         label="Valeur réelle de référence (modifiable)",
                         minimum=0,
                     )
-                    btn_load_ref = gr.Button("Charger réf. réelle (modèle / navire / type)")
+                    btn_load_ref = gr.Button("Actualiser réf. & coûts (modèle / navire / type)")
 
                 with gr.Row():
                     roi_cout_navire = gr.Number(
-                        value=0,
-                        label="Coût horaire navire / surestaries (FCFA / h)",
+                        value=initial_man_rate,
+                        label="Coût horaire navire / surestaries — manutention uniquement (FCFA / h)",
                         minimum=0,
                     )
                     roi_cout_remorquage = gr.Number(
-                        value=0,
+                        value=initial_rem_rate,
                         label="Coût horaire remorquage (FCFA / h)",
                         minimum=0,
-                    )
-                    roi_nb_escales = gr.Number(
-                        value=1,
-                        label="Nombre d'escales / an (extrapolation)",
-                        minimum=1,
                     )
                     roi_part_rem = gr.Slider(
                         minimum=0,
@@ -679,24 +856,24 @@ def build_gradio_app() -> gr.Blocks:
                     btn_reset_roi = gr.Button("Réinitialiser les variables du navire")
 
                 roi_summary_md = gr.Markdown(
-                    "Choisissez le **modèle**, le **navire** ou le **type de navire**, cliquez sur **Charger réf. réelle**, renseignez vos **tarifs horaires (FCFA/h)** puis lancez le calcul."
+                    "Choisissez le **modèle** ou le **navire** (ou modifiez les valeurs), puis lancez le calcul."
                 )
                 roi_details_json = gr.Code(language="json", label="Détails du calcul ROI", lines=12)
 
                 roi_model_dd.change(
-                    fn=get_real_reference_duration,
+                    fn=sync_roi_from_model_and_ship,
                     inputs=[roi_model_dd, roi_navire_dd, *roi_form_components],
-                    outputs=roi_duree_reelle,
+                    outputs=[roi_duree_reelle, roi_cout_navire, roi_cout_remorquage, *roi_form_components],
                 )
                 roi_navire_dd.change(
-                    fn=get_real_reference_duration,
+                    fn=sync_roi_from_model_and_ship,
                     inputs=[roi_model_dd, roi_navire_dd, *roi_form_components],
-                    outputs=roi_duree_reelle,
+                    outputs=[roi_duree_reelle, roi_cout_navire, roi_cout_remorquage, *roi_form_components],
                 )
                 btn_load_ref.click(
-                    fn=get_real_reference_duration,
+                    fn=sync_roi_from_model_and_ship,
                     inputs=[roi_model_dd, roi_navire_dd, *roi_form_components],
-                    outputs=roi_duree_reelle,
+                    outputs=[roi_duree_reelle, roi_cout_navire, roi_cout_remorquage, *roi_form_components],
                 )
                 btn_calc_roi.click(
                     fn=simulate_financial_roi_from_model,
@@ -706,7 +883,6 @@ def build_gradio_app() -> gr.Blocks:
                         roi_duree_reelle,
                         roi_cout_navire,
                         roi_cout_remorquage,
-                        roi_nb_escales,
                         roi_part_rem,
                         *roi_form_components,
                     ],
