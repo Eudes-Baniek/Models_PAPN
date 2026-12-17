@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 import traceback
 from typing import Any, Dict, List
 
@@ -373,12 +374,31 @@ def _is_manutention_model(model_key: str, ref_col: str) -> bool:
     return bool(tokens & allowed)
 
 
+def _find_excel_file() -> str | None:
+    # Racine du dépôt Models_PAPN (parent de app/) en priorité
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates: List[Path] = [
+        repo_root / "Base_remorquage.xlsx",
+        Path("Base_remorquage.xlsx"),
+        repo_root / "artifacts" / "Base_remorquage.xlsx",
+        Path("artifacts") / "Base_remorquage.xlsx",
+    ]
+    for p in candidates:
+        try:
+            if p.exists():
+                return str(p)
+        except Exception:
+            continue
+    return None
+
+
 def _load_reference_maps() -> tuple[
     Dict[str, Dict[str, float]],
     Dict[str, float],
     Dict[str, str],
     Dict[str, float],
     Dict[str, float],
+    str | None,
 ]:
     col_type_means: Dict[str, Dict[str, float]] = {
         col: {} for col in FALLBACK_COL_GLOBAL_MEANS
@@ -391,11 +411,7 @@ def _load_reference_maps() -> tuple[
     rem_type_rates: Dict[str, float] = {}
     man_type_rates: Dict[str, float] = dict(FALLBACK_MANUTENTION_TYPE_RATES)
 
-    candidate_paths = [
-        "Base_remorquage.xlsx",
-        os.path.join("artifacts", "Base_remorquage.xlsx"),
-    ]
-    excel_path = next((p for p in candidate_paths if os.path.exists(p)), None)
+    excel_path = _find_excel_file()
 
     if excel_path:
         try:
@@ -436,7 +452,7 @@ def _load_reference_maps() -> tuple[
                         top_t = max(t_grp.items(), key=lambda kv: kv[1])[0]
                         model_to_top_type[col] = top_t
 
-            # Taux horaire remorquage (FCFA/h)
+            # Taux horaire remorquage (FCFA/h) calculé depuis Base_remorquage.xlsx
             if "montant_total_mouvements" in df.columns:
                 mt_mvt = pd.to_numeric(df["montant_total_mouvements"], errors="coerce")
                 man_in = pd.to_numeric(df.get("nb_heure_manoeuvre_entree"), errors="coerce").fillna(0.0)
@@ -453,7 +469,7 @@ def _load_reference_maps() -> tuple[
                         .to_dict()
                     )
 
-                # Taux horaire manutention / surestaries (FCFA/h)
+                # Taux horaire manutention / surestaries (FCFA/h) calculé depuis Base_remorquage.xlsx
                 dur_op = pd.to_numeric(df.get("Duree_operationnelle"), errors="coerce")
                 dur_esc = pd.to_numeric(df.get("Duree_escale"), errors="coerce")
                 eff_h = np.where(dur_op > 0, dur_op, dur_esc)
@@ -470,7 +486,7 @@ def _load_reference_maps() -> tuple[
                         .to_dict()
                     )
         except Exception:
-            pass
+            excel_path = None
 
     return (
         col_type_means,
@@ -478,6 +494,7 @@ def _load_reference_maps() -> tuple[
         model_to_top_type,
         rem_type_rates,
         man_type_rates,
+        excel_path,
     )
 
 
@@ -487,6 +504,7 @@ def _load_reference_maps() -> tuple[
     _MODEL_TO_TOP_TYPE,
     _REM_TYPE_RATES,
     _MAN_TYPE_RATES,
+    _EXCEL_LOADED_PATH,
 ) = _load_reference_maps()
 
 
@@ -503,32 +521,39 @@ def _resolve_type_for_model(
 def _compute_reference_and_rates(
     model_key: str,
     type_val: str | None,
-) -> tuple[float, float, float]:
+) -> tuple[float, float, float, str]:
     col = _resolve_excel_column_for_model(model_key)
     type_key = (type_val or "").strip().upper()
 
     # 1. Valeur réelle de référence selon le modèle et le type (case Type)
     if type_key in _COL_TYPE_MEANS.get(col, {}):
         ref_val = round(float(_COL_TYPE_MEANS[col][type_key]), 2)
+        ref_src = f"Calculé Excel (col={col}, Type={type_key})"
     else:
         ref_val = round(float(_COL_GLOBAL_MEANS.get(col, EMPIRICAL_GLOBAL_MEAN)), 2)
+        ref_src = f"Moyenne globale / secours (col={col}, Type={type_key or 'N/A'})"
 
     # 2. Coût horaire remorquage (FCFA/h) selon le type (case Type)
     if type_key in _REM_TYPE_RATES:
         rem_rate = round(float(_REM_TYPE_RATES[type_key]), 0)
+        rem_src = f"Calculé Excel remorquage (Type={type_key})"
     else:
         rem_rate = round(float(FALLBACK_REMORQUAGE_RATE_GLOBAL), 0)
+        rem_src = f"Secours remorquage global (Type={type_key or 'N/A'})"
 
     # 3. Coût horaire navire / surestaries (manutention) : UNIQUEMENT pour tonne_heure_op et tonne_m_lineaire
     if _is_manutention_model(model_key, col):
         if type_key in _MAN_TYPE_RATES:
             man_rate = round(float(_MAN_TYPE_RATES[type_key]), 0)
+            man_src = f"Calculé Excel manutention (Type={type_key})"
         else:
             man_rate = round(float(FALLBACK_MANUTENTION_RATE_GLOBAL), 0)
+            man_src = f"Secours manutention global (Type={type_key or 'N/A'})"
     else:
         man_rate = 0.0
+        man_src = "0 (modèle non manutention)"
 
-    return ref_val, rem_rate, man_rate
+    return ref_val, rem_rate, man_rate, f"{ref_src} | {rem_src} | {man_src}"
 
 
 def sync_roi_from_model(
@@ -537,7 +562,7 @@ def sync_roi_from_model(
 ) -> tuple[Any, ...]:
     parsed = _build_features_from_form(*form_values)
     resolved_type = _resolve_type_for_model(model_key, parsed.get("Type"))
-    ref_val, rem_rate, man_rate = _compute_reference_and_rates(model_key, resolved_type)
+    ref_val, rem_rate, man_rate, _ = _compute_reference_and_rates(model_key, resolved_type)
 
     updated_form = []
     for key in ALL_DEDICATED_KEYS:
@@ -554,7 +579,8 @@ def sync_roi_from_type(
     *form_values: Any,
 ) -> tuple[float, float, float]:
     parsed = _build_features_from_form(*form_values)
-    return _compute_reference_and_rates(model_key, parsed.get("Type"))
+    ref_val, rem_rate, man_rate, _ = _compute_reference_and_rates(model_key, parsed.get("Type"))
+    return ref_val, man_rate, rem_rate
 
 
 def simulate_financial_roi_from_model(
@@ -568,6 +594,7 @@ def simulate_financial_roi_from_model(
     parsed = _build_features_from_form(*form_values)
     ref_col = _resolve_excel_column_for_model(model_key)
     manutention_actif = _is_manutention_model(model_key, ref_col)
+    _, _, _, calc_trace = _compute_reference_and_rates(model_key, parsed.get("Type"))
 
     try:
         pred, info = registry.predict(model_key, parsed)
@@ -604,9 +631,13 @@ def simulate_financial_roi_from_model(
         else "Non applicable (réservé aux modèles `tonne_heure_op` et `tonne_m_lineaire`)"
     )
 
+    excel_status = f"`{_EXCEL_LOADED_PATH}`" if _EXCEL_LOADED_PATH else "Non trouvé (valeurs de secours utilisées)"
+
     summary_md = (
         f"### Impact financier calculé depuis le modèle `{model_key}`\n\n"
-        f"- **Colonne de référence (`Base_remorquage.xlsx`) :** `{ref_col}`\n"
+        f"- **Fichier Excel (`Base_remorquage.xlsx`) :** {excel_status}\n"
+        f"- **Origine du calcul dynamique :** `{calc_trace}`\n"
+        f"- **Colonne de référence :** `{ref_col}`\n"
         f"- **Type de navire (`Type`) :** `{parsed.get('Type')}`\n"
         f"- **Valeur réelle de référence :** `{t_reel:.2f}`\n"
         f"- **Valeur prédite par le modèle :** `{t_predit:.2f}`\n"
@@ -624,6 +655,8 @@ def simulate_financial_roi_from_model(
         {
             "model_key": model_key,
             "target": info.get("target", model_key),
+            "excel_file": _EXCEL_LOADED_PATH,
+            "calculation_trace": calc_trace,
             "reference_column": ref_col,
             "manutention_applicable": manutention_actif,
             "ship_type": parsed.get("Type"),
@@ -719,7 +752,7 @@ def build_gradio_app() -> gr.Blocks:
 
             with gr.Tab("Impact financier / ROI"):
                 gr.Markdown(
-                    "La valeur réelle de référence et les coûts horaires sont calculés automatiquement depuis "
+                    "La valeur réelle de référence et les coûts horaires sont calculés dynamiquement depuis "
                     "`Base_remorquage.xlsx` selon le modèle et la case `Type` des variables catégorielles. "
                     "Le coût horaire navire / surestaries (manutention) s'applique uniquement aux modèles "
                     "`tonne_heure_op` et `tonne_m_lineaire`. Tous les champs restent modifiables."
@@ -730,7 +763,7 @@ def build_gradio_app() -> gr.Blocks:
                     default_model,
                     str(DEFAULT_PORT_FEATURES.get("Type", "BULK CARRIER")),
                 )
-                initial_ref_duration, initial_rem_rate, initial_man_rate = _compute_reference_and_rates(
+                initial_ref_duration, initial_rem_rate, initial_man_rate, _ = _compute_reference_and_rates(
                     default_model,
                     init_type,
                 )
