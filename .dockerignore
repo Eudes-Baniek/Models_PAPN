@@ -27,6 +27,7 @@ Thumbs.db
 *.bak
 *.csv
 *.xlsx
+!Base_remorquage.xlsx
 
 # Décommente la ligne ci-dessous UNIQUEMENT si les .joblib ne sont pas copiés via COPY artifacts/
 # artifacts/models/*.joblib
