@@ -253,15 +253,108 @@ def run_cascade_form(execution_order_json: str, *form_values: Any) -> tuple[str,
     return "\n".join(md_lines), json.dumps(steps_log, indent=2, ensure_ascii=False)
 
 
+# --- AJOUT : Module Impact financier / ROI dynamique basé sur les modèles ---
+
+def _format_fcfa(amount: float) -> str:
+    return f"{amount:,.0f}".replace(",", " ") + " FCFA"
+
+
+def simulate_financial_roi_from_model(
+    model_key: str,
+    duree_reelle_heures: float,
+    cout_horaire_navire: float,
+    cout_horaire_remorquage: float,
+    nb_escales_an: float,
+    part_remorquage_liee_au_gain: float,
+    *form_values: Any,
+) -> tuple[str, str]:
+    parsed = _build_features_from_form(*form_values)
+
+    try:
+        pred, info = registry.predict(model_key, parsed)
+        t_predit = float(_to_json_safe(pred))
+    except Exception as exc:
+        return (
+            f"Erreur lors de la prédiction du modèle `{model_key}` : {exc}\n\n```text\n{traceback.format_exc()}\n```",
+            "{}",
+        )
+
+    t_reel = max(0.0, float(duree_reelle_heures or 0.0))
+    c_nav = max(0.0, float(cout_horaire_navire or 0.0))
+    c_rem = max(0.0, float(cout_horaire_remorquage or 0.0))
+    n_escales = max(0.0, float(nb_escales_an or 0.0))
+    part_rem = min(100.0, max(0.0, float(part_remorquage_liee_au_gain or 0.0))) / 100.0
+
+    # Écart réel - prédiction : positif = temps gagné, négatif = dépassement
+    ecart_heures = t_reel - t_predit
+    heures_gagnees = max(0.0, ecart_heures)
+    heures_perdues = max(0.0, -ecart_heures)
+    pct_ecart = ((t_reel - t_predit) / t_reel * 100.0) if t_reel > 0 else 0.0
+
+    heures_an = n_escales * ecart_heures
+    heures_mois = heures_an / 12.0
+
+    impact_navire_escale = ecart_heures * c_nav
+    impact_remorquage_escale = ecart_heures * part_rem * c_rem
+    impact_total_escale = impact_navire_escale + impact_remorquage_escale
+
+    impact_navire_an = impact_navire_escale * n_escales
+    impact_navire_mois = impact_navire_an / 12.0
+
+    impact_remorquage_an = impact_remorquage_escale * n_escales
+    impact_remorquage_mois = impact_remorquage_an / 12.0
+
+    impact_total_an = impact_total_escale * n_escales
+    impact_total_mois = impact_total_an / 12.0
+
+    statut = (
+        f" **Économie réalisée** : `{heures_gagnees:.2f} h` gagnées par escale ({pct_ecart:.1f} %)"
+        if ecart_heures >= 0
+        else f" **Dépassement / alerte surcoût** : `{heures_perdues:.2f} h` au-dessus de la référence ({abs(pct_ecart):.1f} %)"
+    )
+
+    summary_md = (
+        f"### Impact financier calculé depuis le modèle `{model_key}`\n\n"
+        f"- **Durée réelle / référence saisie :** `{t_reel:.2f} h`\n"
+        f"- **Durée prédite par le modèle :** `{t_predit:.2f} h`\n"
+        f"- **Écart (Réel − Prédit) :** `{ecart_heures:+.2f} h` — {statut}\n\n"
+        f"| Indicateur | Par escale | Mensuel (extrapolé) | Annuel ({n_escales:.0f} escales) |\n"
+        f"| :--- | :---: | :---: | :---: |\n"
+        f"| **Impact total net** | **{_format_fcfa(impact_total_escale)}** | **{_format_fcfa(impact_total_mois)}** | **{_format_fcfa(impact_total_an)}** |\n"
+        f"| Temps navire / surestaries | {_format_fcfa(impact_navire_escale)} | {_format_fcfa(impact_navire_mois)} | {_format_fcfa(impact_navire_an)} |\n"
+        f"| Remorquage ({part_rem * 100:.0f} % de l'écart) | {_format_fcfa(impact_remorquage_escale)} | {_format_fcfa(impact_remorquage_mois)} | {_format_fcfa(impact_remorquage_an)} |"
+    )
+
+    details_json = json.dumps(
+        {
+            "model_key": model_key,
+            "target": info.get("target", model_key),
+            "duree_reelle_heures": t_reel,
+            "duree_predite_heures": round(t_predit, 4),
+            "ecart_reel_moins_predit_heures": round(ecart_heures, 4),
+            "ecart_pourcent": round(pct_ecart, 2),
+            "impact_total_escale_fcfa": round(impact_total_escale, 2),
+            "impact_total_mois_fcfa": round(impact_total_mois, 2),
+            "impact_total_an_fcfa": round(impact_total_an, 2),
+            "heures_nettes_mois": round(heures_mois, 2),
+            "heures_nettes_an": round(heures_an, 2),
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+    return summary_md, details_json
+
+
 def build_gradio_app() -> gr.Blocks:
     choices = _model_choices()
     default_model = "duree_escale" if "duree_escale" in choices else (choices[0] if choices else "")
     single_inputs_map: Dict[str, gr.Component] = {}
     cascade_inputs_map: Dict[str, gr.Component] = {}
+    roi_inputs_map: Dict[str, gr.Component] = {}
 
     with gr.Blocks(title="Aide à la Décision Portuaire — PAPN") as demo:
         gr.Markdown(
-            f"# Aide à la Décision Portuaire — PAPN\n"
+            f"# Prévisions opérationnelles Portuaire — PAPN\n"
             f"**Modèles chargés :** `{len(registry.pipelines)}` / `{len(registry.models_meta)}`"
         )
 
@@ -324,6 +417,81 @@ def build_gradio_app() -> gr.Blocks:
                     fn=reset_default_form,
                     inputs=[],
                     outputs=cascade_form_components,
+                )
+
+            with gr.Tab("Impact financier / ROI"):
+                gr.Markdown(
+                    "Le gain en heures est **calculé automatiquement** à partir de l'écart "
+                    "`Durée réelle / référence − Prédiction du modèle`."
+                )
+
+                with gr.Row():
+                    roi_model_dd = gr.Dropdown(
+                        choices=choices,
+                        value=default_model,
+                        label="Modèle de durée à comparer",
+                    )
+                    roi_duree_reelle = gr.Number(
+                        value=24.0,
+                        label="Durée réelle / historique observée (heures)",
+                        minimum=0,
+                    )
+
+                with gr.Row():
+                    roi_cout_navire = gr.Number(
+                        value=0,
+                        label="Coût horaire navire / surestaries (FCFA / h)",
+                        minimum=0,
+                    )
+                    roi_cout_remorquage = gr.Number(
+                        value=0,
+                        label="Coût horaire remorquage (FCFA / h)",
+                        minimum=0,
+                    )
+                    roi_nb_escales = gr.Number(
+                        value=1,
+                        label="Nombre d'escales / an (extrapolation)",
+                        minimum=1,
+                    )
+                    roi_part_rem = gr.Slider(
+                        minimum=0,
+                        maximum=100,
+                        step=5,
+                        value=50,
+                        label="Part de l'écart impactant le remorquage (%)",
+                    )
+
+                roi_form_components = _render_feature_form("roi", roi_inputs_map)
+
+                with gr.Row():
+                    btn_calc_roi = gr.Button(
+                        "Prédire et calculer l'impact financier (FCFA)",
+                        variant="primary",
+                    )
+                    btn_reset_roi = gr.Button("Réinitialiser les variables du navire")
+
+                roi_summary_md = gr.Markdown(
+                    "Saisissez la **durée réelle**, vos **tarifs horaires PAPN** (en FCFA/h) et les caractéristiques du navire."
+                )
+                roi_details_json = gr.Code(language="json", label="Détails du calcul ROI", lines=12)
+
+                btn_calc_roi.click(
+                    fn=simulate_financial_roi_from_model,
+                    inputs=[
+                        roi_model_dd,
+                        roi_duree_reelle,
+                        roi_cout_navire,
+                        roi_cout_remorquage,
+                        roi_nb_escales,
+                        roi_part_rem,
+                        *roi_form_components,
+                    ],
+                    outputs=[roi_summary_md, roi_details_json],
+                )
+                btn_reset_roi.click(
+                    fn=reset_default_form,
+                    inputs=[],
+                    outputs=roi_form_components,
                 )
 
     return demo
