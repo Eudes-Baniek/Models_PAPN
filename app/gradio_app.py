@@ -376,11 +376,14 @@ def _is_manutention_model(model_key: str, ref_col: str) -> bool:
 
 def _find_excel_file() -> str | None:
     repo_root = Path(__file__).resolve().parent.parent
+    cwd = Path.cwd().resolve()
+
     candidates: List[Path] = [
         repo_root / "Base_remorquage.xlsx",
+        cwd / "Base_remorquage.xlsx",
         Path("Base_remorquage.xlsx"),
         repo_root / "artifacts" / "Base_remorquage.xlsx",
-        Path("artifacts") / "Base_remorquage.xlsx",
+        cwd / "artifacts" / "Base_remorquage.xlsx",
     ]
     for p in candidates:
         try:
@@ -388,6 +391,17 @@ def _find_excel_file() -> str | None:
                 return str(p)
         except Exception:
             continue
+
+    # Recherche ciblée dans les dossiers proches de repo_root et cwd
+    for base_dir in (repo_root, cwd):
+        try:
+            if base_dir.exists() and base_dir.is_dir():
+                for found in base_dir.rglob("Base_remorquage.xlsx"):
+                    if found.is_file():
+                        return str(found)
+        except Exception:
+            continue
+
     return None
 
 
