@@ -15,6 +15,7 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 
 COPY app/ ./app/
 COPY artifacts/ ./artifacts/
+COPY Base_remorquage.xlsx ./Base_remorquage.xlsx
 
 EXPOSE 7860
 
